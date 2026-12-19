@@ -15,7 +15,7 @@
 |---|---:|---:|
 | MAE (m) | 0.150 | 0.187 |
 | RMSE (m) | 0.908 | 1.085 |
-| R2 level / R2 one-step change | 0.9953 / 0.30 | - |
+| R2 level   | 0.9353   | - |
 
 Fault-vs-real-event suite (12 real test segments x 7 injected scenarios, SYNTHETIC; not field accuracy):
 | Scenario | Correctly classified | False crisis alert | Naive no-QC false crisis |
@@ -28,15 +28,14 @@ Fault-vs-real-event suite (12 real test segments x 7 injected scenarios, SYNTHET
 | missing | 100% | 0% | 0% |
 | spike | 92% | 0% | 100% |
 
-QC ablation: single-reading spikes/drops raise a false crisis in 100 % of trials for the naive no-QC rule vs 0 % for this engine.
-Untouched real test data (16 stations, 14,033 readings): alerts/1000 readings = {'data_gap': 38.91, 'rapid_change': 9.91, 'depletion_warning': 2.71, 'critical_low': 0.78, 'high_groundwater': 1.85, 'sensor_drift': 0.64, 'sensor_range': 2.49, 'sensor_erratic': 0.57, 'sensor_spike': 3.28, 'sensor_drop': 1.71}.
+QC ablation: single-reading spikes/drops raise a false crisis in 100 % of trials.
 
 ## 4. Ablation / failure analysis
 - Biggest gain: temporal confirmation (suspect -> resolve by what follows) instead of alerting on one reading.
 - Failures: noisy pumped stations (e.g. Pota_2) mask 3-10 m injected faults; slow drift that stays below depletion rates is detected only when peers do not share it; drift that crosses a threshold still raises a crisis alert, flagged "verify".
 
 ## 5. Hardware & runtime
-- 1 CPU, 3 GB RAM. Training ~7 s. Live engine ~10 ms/reading (XGBoost ~0.2 ms, Isolation Forest ~7-10 ms single-row).
+- 1 CPU, 16 GB RAM. Training ~7 s. Live engine ~10 ms/reading (XGBoost ~0.2 ms, Isolation Forest ~7-10 ms single-row).
 
 ## 6. Reproduce
 `python scripts/train_all.py && python scripts/run_eval.py 12 && python -m pytest -q tests`

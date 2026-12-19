@@ -14,6 +14,9 @@ from jalnetra.config import EngineConfig
 from jalnetra.data_ingestion import load_raw, parse_manual
 from jalnetra.preprocessing import preprocess, station_thresholds
 from jalnetra.simulation import Simulator, peer_rates
+from jalnetra.advisory import assess_situation, answer_situation_question
+from jalnetra.bhashini import LANGUAGES as BHASHINI_LANGS, is_configured as bhashini_ready, translate_advisory, translate_text
+from jalnetra.analytics import compute_station_analytics, district_risk_summary
 
 st.set_page_config(page_title="NeerRakshak · DWLR Monitoring", layout="wide")
 ss = st.session_state
@@ -158,7 +161,7 @@ st.markdown(
 )
 page = st.radio(
     "Navigation",
-    ["Home", "Live Monitoring", "Anomaly Detection", "Alert History", "Dataset Explorer"],
+    ["Home", "Live Monitoring", "Recharge & Extraction", "Anomaly Detection", "Alert History", "Dataset Explorer"],
     horizontal=True,
     label_visibility="collapsed",
 )
@@ -280,6 +283,43 @@ def render_live():
     for a in reversed(alerts[-6:]):
         st.markdown(alert_html(a), unsafe_allow_html=True)
 
+    ctx = assess_situation(df, alerts, meta["thr"], meta["station"])
+    ss["_last_ctx"] = ctx
+    lang_name = ss.get("advisory_lang", "English")
+    lang_code = BHASHINI_LANGS.get(lang_name, "en")
+    t_ctx = translate_advisory(ctx, lang_code)
+    st.markdown("#### Situation Advisory")
+    if lang_code != "en" and not bhashini_ready():
+        st.caption("Bhashini API keys not configured (`BHASHINI_USER_ID`, `BHASHINI_ULCA_API_KEY`). Showing English fallback.")
+    if t_ctx["is_fault"]:
+        st.caption(f"{t_ctx['headline']} · Preventive measures hidden during sensor fault ({t_ctx['last_label']})")
+        a2, a3 = st.columns(2)
+        with a2:
+            st.markdown("**Conservation Measures**")
+            for item in t_ctx["conservation"]:
+                st.markdown(f"- {item}")
+        with a3:
+            st.markdown("**Farmer Guidance**")
+            st.markdown(f"- {t_ctx['crops_avoid']}")
+            for item in t_ctx["farmer_care"]:
+                st.markdown(f"- {item}")
+    else:
+        st.caption(t_ctx["headline"])
+        a1, a2, a3 = st.columns(3)
+        with a1:
+            st.markdown("**Preventive Measures**")
+            for item in t_ctx["preventive"]:
+                st.markdown(f"- {item}")
+        with a2:
+            st.markdown("**Conservation Measures**")
+            for item in t_ctx["conservation"]:
+                st.markdown(f"- {item}")
+        with a3:
+            st.markdown("**Farmer Guidance**")
+            st.markdown(f"- {t_ctx['crops_avoid']}")
+            for item in t_ctx["farmer_care"]:
+                st.markdown(f"- {item}")
+
 if page == "Home":
     hero("Monitoring Console", "Real-time DWLR groundwater telemetry, sensor fault filtering, and alert management")
     clean, _p = get_builtin()
@@ -296,8 +336,69 @@ if page == "Home":
 
 elif page == "Live Monitoring":
     hero("Live Monitoring", "Sequential 6-hourly telemetry stream with real-time fault filtering")
-    st.slider("Chart window (readings)", 20, 500, 80, 10, key="window")
+    c_win, c_lang = st.columns([3, 1])
+    c_win.slider("Chart window (readings)", 20, 500, 80, 10, key="window")
+    c_lang.selectbox("Advisory language (Bhashini)", list(BHASHINI_LANGS.keys()), key="advisory_lang")
     st.fragment(render_live, run_every=(float(ss.interval) if ss.sim_state == "running" else None))()
+    if ss.get("_last_ctx") is not None:
+        st.markdown("#### Situation Q&A")
+        st.caption("Ask about current DWLR levels, preventive/conservation actions, or farmer crop advice.")
+        q = st.text_input("Question", placeholder="e.g. Which crops should farmers avoid right now?", key="qa_input", label_visibility="collapsed")
+        if q:
+            ans = answer_situation_question(q, ss["_last_ctx"])
+            lang_code = BHASHINI_LANGS.get(ss.get("advisory_lang", "English"), "en")
+            st.info(translate_text(ans, lang_code))
+
+elif page == "Recharge & Extraction":
+    hero("Recharge & Extraction Analytics", "Daily/seasonal recharge index, water-table slope, rainfall correlation, extraction stage (%), and CGWB aquifer risk")
+    clean, _peer, _lbl = get_dataset()
+    c_stn, c_rain = st.columns([2, 1])
+    stn = c_stn.selectbox("Station", sorted(clean["station"].unique()), key="analytics_station",
+                          index=sorted(clean["station"].unique()).index("Kadholi") if "Kadholi" in set(clean["station"]) else 0)
+    rain_file = c_rain.file_uploader("Optional rainfall CSV (date, rainfall_mm)", type="csv", key="rain_csv")
+    rain_df = None
+    if rain_file is not None:
+        try:
+            rdf = pd.read_csv(rain_file)
+            rdf.columns = [c.strip().lower() for c in rdf.columns]
+            if "date" in rdf.columns and "rainfall_mm" in rdf.columns:
+                rdf["date"] = pd.to_datetime(rdf["date"], errors="coerce")
+                rain_df = rdf.dropna(subset=["date", "rainfall_mm"])
+        except Exception:
+            st.warning("Could not parse rainfall CSV; using Nagpur IMD monthly normal proxy.")
+
+    res = compute_station_analytics(clean[clean["station"] == stn], rain_df)
+    if not res["ok"]:
+        st.info(res["reason"])
+    else:
+        m1 = st.columns(5)
+        kpi(m1[0], "Daily Recharge Index", f"{res['daily_recharge_index']:+.4f} m/d", "mean daily table rise (+)")
+        kpi(m1[1], "Seasonal Recharge Index", f"{res['seasonal_recharge_index']:.2f}x", f"monsoon {res['monsoon_recharge_m']:.1f} m / dry {res['dry_drawdown_m']:.1f} m")
+        kpi(m1[2], "Water-Table Slope (30d)", f"{res['slope_30d_m_day']:+.4f} m/d", f"full-period {res['slope_full_m_year']:+.2f} m/yr")
+        kpi(m1[3], "Rainfall Correlation", f"r = {res['rain_corr']:+.2f}", res["rain_source"])
+        kpi(m1[4], "Extraction Stage", f"{res['stage_pct']:.1f}%", f"CGWB Risk: {res['risk']}")
+
+        g1, g2 = st.columns(2)
+        monthly = res["monthly"].reset_index()
+        fig_r = go.Figure()
+        fig_r.add_trace(go.Bar(x=monthly["ts"], y=monthly["rainfall_mm"], name="Rainfall (mm)", marker_color="#cbd5e1", yaxis="y2"))
+        fig_r.add_trace(go.Scatter(x=monthly["ts"], y=monthly["recharge_m"], name="Net Recharge (m)", mode="lines+markers", line=dict(color="#0e7490", width=2.2)))
+        fig_r.update_layout(
+            template="plotly_white", height=360, title=f"{stn} — Monthly Recharge vs Rainfall",
+            yaxis=dict(title="Net Recharge (m)"),
+            yaxis2=dict(title="Rainfall (mm)", overlaying="y", side="right", showgrid=False),
+            legend=dict(orientation="h", y=-0.2),
+        )
+        g1.plotly_chart(fig_r, width="stretch")
+
+        daily = res["daily"].reset_index()
+        fig_d = px.line(daily, x="ts", y="depth", template="plotly_white", height=360, title=f"{stn} — Daily Water Table & Slope")
+        fig_d.update_yaxes(autorange="reversed", title="Depth (m bgl)")
+        g2.plotly_chart(fig_d, width="stretch")
+
+    st.markdown("#### District Aquifer Risk Summary (CGWB Classification)")
+    summary_df = district_risk_summary(clean)
+    st.dataframe(summary_df, width="stretch", height=340, hide_index=True)
 
 elif page == "Anomaly Detection":
     hero("Anomaly Detection", "How the two models and the temporal rules classified every reading")
